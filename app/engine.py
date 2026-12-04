@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,6 +46,24 @@ class Chunk:
 
 
 @dataclass
+class EncoderOp:
+    """真实编码器的一次确定性操作，用于在影子编码器上逐字节重放。
+
+    kind:
+      * 'settings'     -> apply_settings(capacity, max_blocked)
+      * 'encode'       -> encode(stream_id, headers)
+      * 'decoder_feed' -> feed_decoder(wire)（反馈会改变后续编码，见 README 实测）
+    """
+
+    kind: str
+    stream_id: int | None = None
+    headers: list[tuple[bytes, bytes]] | None = None
+    data: bytes | None = None
+    capacity: int | None = None
+    max_blocked: int | None = None
+
+
+@dataclass
 class RequestStream:
     stream_id: int
     path: str
@@ -62,6 +81,11 @@ class RequestStream:
     created_tick: int | None = None
     # 各流实发字节统计（含头块在请求流上的字节）
     bytes_sent: int = 0
+    # 入队来源：manual（直接加入/不限额）或 trial（限额试算通过）
+    source: str = "manual"
+    # 若经由限额试算入队，记录试算单号与当时判定的实需字节
+    trial_id: int | None = None
+    trial_need_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +102,9 @@ class RequestStream:
             "bytes_sent": self.bytes_sent,
             "recv_header_len": len(self.recv_header),
             "header_block_len": len(self.header_block),
+            "source": self.source,
+            "trial_id": self.trial_id,
+            "trial_need_bytes": self.trial_need_bytes,
         }
 
 
@@ -89,6 +116,8 @@ class SimState:
     encoder_paused: bool = False
     encoder: Any = None
     decoder: Any = None
+    # 引擎级可重入锁：HTTP 线程与限额试算工作线程通过它串行访问本对象。
+    lock: threading.RLock = field(default_factory=threading.RLock)
     # stream_id -> RequestStream
     streams: dict[int, RequestStream] = field(default_factory=dict)
     # 每条流的待发 Chunk 队列（请求流 id / ENCODER_STREAM_ID / DECODER_STREAM_ID）
@@ -96,6 +125,14 @@ class SimState:
     # 已被解码器标记阻塞、等待表项的流 id
     blocked: set[int] = field(default_factory=set)
     next_stream_id: int = 0
+    # 真实编码器操作流水（settings/encode/feed_decoder），供试算影子编码器重放。
+    encoder_ops: list[EncoderOp] = field(default_factory=list)
+    # 编码纪元：任何会改变后续编码结果或可用流号的事件（请求入队、反馈送达）都使其 +1。
+    # 试算提交时记录纪元，出结果时纪元不一致即判定试算过期，必须按新状态重算。
+    encoder_epoch: int = 0
+    # 限额试算（app.trial.TrialState，避免循环导入这里不写具体类型）
+    trial: Any = None
+    next_trial_id: int = 1
     # 逐拍历史
     history: list[dict[str, Any]] = field(default_factory=list)
     event_log: list[dict[str, Any]] = field(default_factory=list)
@@ -103,16 +140,22 @@ class SimState:
     total_bytes_sent: int = 0
     settings_sent: bool = False
 
+    def bump_epoch(self, reason: str) -> None:
+        """标记编码状态发生变化（请求入队 / 解码器反馈送达编码器）。"""
+        self.encoder_epoch += 1
+        self._epoch_reason = reason  # 仅便于排障，不参与序列化
+
     def log_event(self, kind: str, message: str) -> None:
         self.event_log.append({"tick": self.tick, "kind": kind, "message": message})
 
-    # ---- 序列化（去掉 pylsqpack 对象）----
+    # ---- 序列化（去掉 pylsqpack 对象、锁与线程对象）----
     def to_dict(self) -> dict[str, Any]:
         return {
             "max_blocked": self.max_blocked,
             "budget": self.budget,
             "tick": self.tick,
             "encoder_paused": self.encoder_paused,
+            "encoder_epoch": self.encoder_epoch,
             "streams": [s.to_dict() for s in sorted(self.streams.values(), key=lambda x: x.stream_id)],
             "blocked": sorted(self.blocked),
             "next_stream_id": self.next_stream_id,
@@ -120,6 +163,7 @@ class SimState:
             "event_log": self.event_log[-200:],
             "total_bytes_sent": self.total_bytes_sent,
             "settings_sent": self.settings_sent,
+            "trial": self.trial.to_dict() if self.trial is not None else None,
             "pending": {
                 str(sid): [
                     {"kind": c.kind, "label": c.label, "queued_tick": c.queued_tick,
@@ -152,6 +196,11 @@ def create_session(max_blocked: int, budget: int) -> SimState:
         Chunk("settings", "Set Dynamic Table Capacity (SETTINGS 协商)",
               settings_bytes, queued_tick=0)
     )
+    # 记录第一条编码器操作：影子编码器重放时必须先 apply_settings 才能对齐状态。
+    state.encoder_ops.append(
+        EncoderOp("settings", data=settings_bytes,
+                  capacity=TABLE_CAPACITY, max_blocked=max_blocked)
+    )
     state.log_event("init", f"开场：max_blocked={max_blocked}，每拍额度={budget}B，"
                             f"动态表容量={TABLE_CAPACITY}B")
     return state
@@ -172,21 +221,39 @@ def _encode_headers(raw_headers: list[tuple[str, str]]) -> list[tuple[bytes, byt
     return encoded
 
 
+def build_raw_headers(
+    path: str,
+    extra_headers: list[tuple[str, str]] | None = None,
+    method: str = "GET",
+) -> tuple[list[tuple[str, str]], list[tuple[bytes, bytes]]]:
+    """组装一个请求的完整头字段（伪头 + 附加头），返回字符串形式与字节形式。
+
+    真实入队与限额试算共用本函数，保证两侧编码输入完全一致。
+    """
+    if not isinstance(path, str) or not path.startswith("/"):
+        raise EngineError("path 必须以 / 开头")
+    if not isinstance(method, str) or not method:
+        raise EngineError("method 必须是非空字符串")
+    raw = [(":method", method), (":scheme", "https"), (":authority", "example.com"),
+           (":path", path)]
+    if extra_headers:
+        raw.extend(extra_headers)
+    return raw, _encode_headers(raw)
+
+
 def add_request(
     state: SimState,
     path: str,
     extra_headers: list[tuple[str, str]] | None = None,
     method: str = "GET",
+    source: str = "manual",
 ) -> int:
-    """在两拍之间加入一个请求头块，立即用 pylsqpack 真实编码并入队。"""
-    if not path.startswith("/"):
-        raise EngineError("path 必须以 / 开头")
+    """在两拍之间加入一个请求头块，立即用 pylsqpack 真实编码并入队。
 
-    raw = [(":method", method), (":scheme", "https"), (":authority", "example.com"),
-           (":path", path)]
-    if extra_headers:
-        raw.extend(extra_headers)
-    headers = _encode_headers(raw)
+    source: 'manual'（页面直接加入/不限额）或 'trial'（限额试算通过后入队），
+    仅用于事件日志与流记录展示。
+    """
+    raw, headers = build_raw_headers(path, extra_headers, method)
 
     stream_id = state.next_stream_id
     state.next_stream_id += 4  # 客户端发起的双向流在 HTTP/3 中为偶数 id
@@ -196,13 +263,20 @@ def add_request(
     except Exception as exc:  # pragma: no cover - pylsqpack 内部错误兜底
         raise EngineError(f"编码器失败: {exc}") from exc
 
+    # 记录真实编码器操作，试算的影子编码器据此重放；本次入队同时推进编码纪元。
+    state.encoder_ops.append(
+        EncoderOp("encode", stream_id=stream_id, headers=list(headers))
+    )
+    state.bump_epoch("enqueue")
+
     req = RequestStream(
         stream_id=stream_id,
         path=path,
-        headers=[(n, v) for n, v in raw],
+        headers=raw,
         header_block=header_block,
         encoder_bytes=encoder_bytes,
         created_tick=state.tick,
+        source=source,
     )
     state.streams[stream_id] = req
 
@@ -217,8 +291,9 @@ def add_request(
         Chunk("header_block", f"请求头块（流 {stream_id} {path}）",
               header_block, queued_tick=state.tick, ref_stream=stream_id)
     )
+    src_tag = "限额试算通过" if source == "trial" else "直接加入"
     _log(state, "request",
-         f"流 {stream_id} 加入请求 {path}：头块 {len(header_block)}B"
+         f"流 {stream_id}（{src_tag}）加入请求 {path}：头块 {len(header_block)}B"
          + (f"，编码器指令 {len(encoder_bytes)}B" if encoder_bytes else "（无动态表插入）"))
     return stream_id
 
@@ -272,6 +347,10 @@ def _send_available(state: SimState, sid: int, remaining: int,
                 _drain_resumed(state, rid)
         elif sid == DECODER_STREAM_ID:
             state.encoder.feed_decoder(wire)
+            # 反馈会改变编码器后续输出（动态表淘汰/确认计数），必须进入重放日志，
+            # 同时推进纪元：等待中的限额试算据此判定自己基于的编码状态已过期。
+            state.encoder_ops.append(EncoderOp("decoder_feed", data=wire))
+            state.bump_epoch("decoder_feedback")
         else:
             req = state.streams[sid]
             req.recv_header += wire

@@ -53,8 +53,32 @@
       <label class="grow">附加头（每行一个 name: value）
         <textarea id="req-headers" rows="2" placeholder="x-trace-id: trace-aaaa-1111"></textarea>
       </label>
-      <button id="btn-add-request">加入请求</button>
+      <button id="btn-add-request">加入请求（不限额）</button>
     </div>
+  </section>
+
+  <!-- 3b. 限额试算 -->
+  <section class="card">
+    <h2>3b. 限额试算（先算字节，合计不超限才入队）</h2>
+    <div class="row wrap">
+      <label>:path <input id="trial-path" value="/api/v1/limited" style="width:14em"></label>
+      <label>:method <input id="trial-method" value="GET" style="width:6em"></label>
+      <label>字节上限 (byte_limit)
+        <input id="trial-limit" type="number" min="1" value="40" style="width:7em">
+      </label>
+      <label class="grow">附加头（每行一个 name: value）
+        <textarea id="trial-headers" rows="2" placeholder="x-trace-id: trace-aaaa-1111"></textarea>
+      </label>
+      <button id="btn-trial-submit" class="primary">提交限额试算</button>
+      <button id="btn-trial-cancel" disabled>取消试算</button>
+    </div>
+    <p class="hint">
+      额度口径 = pylsqpack 真实编码出的<strong>请求头块 + 本次新增编码器指令</strong>合计字节。
+      试算在后台异步进行（默认约 1 秒出结果），期间可继续推进拍、加入不限额请求；
+      一次只试算一条。拒收不占流号、不留编码痕迹；等待中若反馈送达或别的请求先入队，
+      会按最新编码状态和可用流号自动重新核算。
+    </p>
+    <div id="trial-panel" class="trial-panel"></div>
   </section>
 
   <!-- 4. 各流状态 -->
@@ -63,7 +87,7 @@
     <table id="streams-table">
       <thead>
         <tr>
-          <th>流 ID</th><th>:path</th><th>状态</th><th>加入拍</th><th>交付拍</th>
+          <th>流 ID</th><th>:path</th><th>状态</th><th>来源</th><th>加入拍</th><th>交付拍</th>
           <th>头块字节</th><th>编码器指令</th><th>流上已发</th><th>解码后头字段</th>
         </tr>
       </thead>

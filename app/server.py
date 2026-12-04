@@ -1,19 +1,18 @@
 """Flask 入口：QPACK 指令迟到阻塞模拟台。
 
-页面与 JSON API 共用同一个进程内 SimState（加锁），适合单机教学演示。
+页面与 JSON API 共用同一个进程内 SimState；锁放在 SimState 内部，
+限额试算工作线程与 HTTP 请求线程通过同一把锁串行化对引擎状态的访问。
 """
 
 from __future__ import annotations
-
-import threading
 
 from flask import Flask, jsonify, render_template, request
 
 from . import engine
 from . import qpack_inspect as qi
+from . import trial as trial_mod
 
 app = Flask(__name__)
-_LOCK = threading.RLock()
 STATE: engine.SimState | None = None
 
 
@@ -28,6 +27,11 @@ def _engine_error(exc: Exception):
     return jsonify({"error": str(exc)}), 400
 
 
+@app.errorhandler(trial_mod.TrialError)
+def _trial_error(exc: Exception):
+    return jsonify({"error": str(exc)}), 409
+
+
 @app.get("/")
 def index():
     return render_template("index.html")
@@ -40,57 +44,106 @@ def create_session():
     body = request.get_json(force=True, silent=True) or {}
     max_blocked = int(body.get("max_blocked", 2))
     budget = int(body.get("budget", 32))
-    with _LOCK:
-        STATE = engine.create_session(max_blocked, budget)
+    new_state = engine.create_session(max_blocked, budget)
+    with new_state.lock:
+        STATE = new_state
         return jsonify(STATE.to_dict())
 
 
 @app.get("/api/state")
 def get_state():
-    with _LOCK:
-        return jsonify(_require_state().to_dict())
+    state = _require_state()
+    with state.lock:
+        return jsonify(state.to_dict())
 
 
 @app.post("/api/tick")
 def tick():
-    """推进一拍。"""
-    with _LOCK:
-        record = engine.advance_tick(_require_state())
-        return jsonify({"tick_record": record, "state": _require_state().to_dict()})
+    """推进一拍。试算等待期间同样允许推进。"""
+    state = _require_state()
+    with state.lock:
+        record = engine.advance_tick(state)
+        return jsonify({"tick_record": record, "state": state.to_dict()})
 
 
 @app.post("/api/request")
 def add_request():
-    """两拍之间加入请求头。body: {path, method?, headers?}"""
-    with _LOCK:
-        state = _require_state()
-        body = request.get_json(force=True, silent=True) or {}
-        path = str(body.get("path", "/"))
-        method = str(body.get("method", "GET"))
-        extra = _parse_extra_headers(body.get("headers"))
+    """两拍之间加入请求头（不限额）。body: {path, method?, headers?}
+
+    注意：该调用会推进编码纪元，等待中的限额试算下次出结果时将据此重算。
+    """
+    state = _require_state()
+    body = request.get_json(force=True, silent=True) or {}
+    path = str(body.get("path", "/"))
+    method = str(body.get("method", "GET"))
+    extra = _parse_extra_headers(body.get("headers"))
+    with state.lock:
         sid = engine.add_request(state, path, extra, method=method)
         return jsonify({"stream_id": sid, "state": state.to_dict()})
 
 
+@app.post("/api/trial")
+def submit_trial():
+    """提交一条限额试算（异步）。
+
+    body: {path, byte_limit, method?, headers?, delay?}
+    delay 为可选的试算人工延迟秒数（默认 1s，便于页面观察等待窗口；测试可传 0）。
+    """
+    state = _require_state()
+    body = request.get_json(force=True, silent=True) or {}
+    path = str(body.get("path", "/"))
+    method = str(body.get("method", "GET"))
+    extra = _parse_extra_headers(body.get("headers"))
+    byte_limit = int(body.get("byte_limit", 0))
+    delay = float(body.get("delay", trial_mod.DEFAULT_DELAY))
+    if delay < 0:
+        raise engine.EngineError("delay 必须是非负数")
+    with state.lock:
+        t = trial_mod.submit_trial(
+            state, path, byte_limit, extra, method=method, delay=delay
+        )
+        return jsonify({"trial": t.to_dict(), "state": state.to_dict()})
+
+
+@app.get("/api/trial")
+def get_trial():
+    """查询最近一条试算的状态（页面轮询用）。"""
+    state = _require_state()
+    with state.lock:
+        t = trial_mod.get_trial(state)
+        return jsonify({"trial": t.to_dict() if t else None, "state": state.to_dict()})
+
+
+@app.post("/api/trial/cancel")
+def cancel_trial():
+    """取消仍在等待中的试算。"""
+    state = _require_state()
+    with state.lock:
+        trial_mod.cancel_trial(state)
+        return jsonify(state.to_dict())
+
+
 @app.post("/api/encoder/pause")
 def encoder_pause():
-    with _LOCK:
-        engine.set_encoder_paused(_require_state(), True)
-        return jsonify(_require_state().to_dict())
+    state = _require_state()
+    with state.lock:
+        engine.set_encoder_paused(state, True)
+        return jsonify(state.to_dict())
 
 
 @app.post("/api/encoder/resume")
 def encoder_resume():
-    with _LOCK:
-        engine.set_encoder_paused(_require_state(), False)
-        return jsonify(_require_state().to_dict())
+    state = _require_state()
+    with state.lock:
+        engine.set_encoder_paused(state, False)
+        return jsonify(state.to_dict())
 
 
 @app.post("/api/budget")
 def update_budget():
-    with _LOCK:
-        state = _require_state()
-        body = request.get_json(force=True, silent=True) or {}
+    state = _require_state()
+    body = request.get_json(force=True, silent=True) or {}
+    with state.lock:
         engine.set_budget(state, int(body.get("budget", state.budget)))
         return jsonify(state.to_dict())
 
@@ -99,11 +152,12 @@ def update_budget():
 def sample_blocking():
     """一键载入可重现阻塞的样例（只入队，不推进；随后逐拍点击即可观察）。"""
     global STATE
-    with _LOCK:
-        body = request.get_json(force=True, silent=True) or {}
-        max_blocked = int(body.get("max_blocked", 2))
-        budget = int(body.get("budget", 24))
-        STATE = engine.create_session(max_blocked, budget)
+    body = request.get_json(force=True, silent=True) or {}
+    max_blocked = int(body.get("max_blocked", 2))
+    budget = int(body.get("budget", 24))
+    new_state = engine.create_session(max_blocked, budget)
+    with new_state.lock:
+        STATE = new_state
         # ls-qpack 的启发式（实测）：
         #   第 1 次出现的 name+value 只发字面量（自包含，RIC=0）；
         #   第 2 次出现时生成 Insert With Name Reference 指令，头块 RIC>0；

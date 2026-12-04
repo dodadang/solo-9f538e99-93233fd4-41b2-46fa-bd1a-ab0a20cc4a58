@@ -2,6 +2,7 @@
 
 const $ = (id) => document.getElementById(id);
 let state = null;
+let trialPollTimer = null;
 
 async function call(url, body) {
   const opts = body === undefined
@@ -20,6 +21,7 @@ function refresh(s) {
   renderHistory();
   renderEvents();
   renderEncoderStatus();
+  renderTrial();
 }
 
 function renderEncoderStatus() {
@@ -50,10 +52,17 @@ function badge(st) {
   return `<span class="badge ${cls}">${text}</span>`;
 }
 
+function sourceBadge(s) {
+  if (s.source === "trial") {
+    return `<span class="badge trial" title="限额试算 #${s.trial_id} 通过后入队，实需 ${s.trial_need_bytes}B">试算#${s.trial_id}</span>`;
+  }
+  return `<span class="badge queued">不限额</span>`;
+}
+
 function renderStreams() {
   const tb = $("streams-table").querySelector("tbody");
   if (!state || !state.streams.length) {
-    tb.innerHTML = `<tr><td colspan="9" style="color:var(--muted)">尚无请求流</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="10" style="color:var(--muted)">尚无请求流</td></tr>`;
     return;
   }
   tb.innerHTML = state.streams.map((s) => `
@@ -61,6 +70,7 @@ function renderStreams() {
       <td class="mono">${s.stream_id}</td>
       <td class="mono">${escapeHtml(s.path)}</td>
       <td>${badge(s.state)}</td>
+      <td>${sourceBadge(s)}</td>
       <td>${s.created_tick}</td>
       <td>${s.delivered_tick ?? "—"}</td>
       <td class="mono">${s.header_block_len}B<div class="hex small">${s.header_block_hex}</div></td>
@@ -129,6 +139,97 @@ function escapeHtml(t) {
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+// ---- 限额试算 ----
+const TRIAL_STATUS = {
+  pending: ["waiting", "试算中…"],
+  accepted: ["delivered", "通过已入队"],
+  rejected: ["error", "超限拒收"],
+  error: ["error", "试算出错"],
+  cancelled: ["queued", "已取消"],
+};
+
+function renderTrial() {
+  const panel = $("trial-panel");
+  const t = state.trial;
+  const submitBtn = $("btn-trial-submit");
+  const cancelBtn = $("btn-trial-cancel");
+  if (!t) {
+    panel.innerHTML = `<span style="color:var(--muted)">尚未提交过限额试算</span>`;
+    submitBtn.disabled = false;
+    cancelBtn.disabled = true;
+    stopTrialPolling();
+    return;
+  }
+  const [cls, text] = TRIAL_STATUS[t.status] || ["queued", t.status];
+  const pending = t.status === "pending";
+  submitBtn.disabled = pending;
+  cancelBtn.disabled = !pending;
+
+  const needLine = t.need_bytes === null
+    ? `<span style="color:var(--muted)">等待本拍结果…</span>`
+    : `<strong>${t.need_bytes}B</strong>
+       （头块 ${t.header_block_len}B + 编码器指令 ${t.encoder_instr_len}B，上限 ${t.byte_limit}B）`;
+  const timing = t.elapsed_ms === null
+    ? (pending ? "已提交，等待结果…" : "—")
+    : `提交到出结果耗时 <strong>${t.elapsed_ms}ms</strong>`;
+  const enqueue = t.enqueued_tick === null ? "—"
+    : `第 <strong>${t.enqueued_tick}</strong> 拍入队，流 ID <strong>${t.stream_id}</strong>`;
+
+  panel.innerHTML = `
+    <div class="trial-head">
+      <span class="badge ${cls}">#${t.trial_id} ${text}</span>
+      <span class="mono small">${escapeHtml(t.method)} ${escapeHtml(t.path)}</span>
+      <span class="mono small">实需字节：${needLine}</span>
+    </div>
+    <div class="trial-meta small">
+      <span>${timing}</span>
+      <span>入队拍：${enqueue}</span>
+      <span>重算回合：${t.attempt_count}</span>
+      ${t.reason ? `<span class="trial-reason">${escapeHtml(t.reason)}</span>` : ""}
+    </div>
+    ${t.header_block_hex ? `<div class="hex small">头块：${t.header_block_hex}${t.encoder_instr_hex ? `<br>指令：${t.encoder_instr_hex}` : ""}</div>` : ""}
+    ${renderAttempts(t.attempts)}`;
+
+  if (pending) startTrialPolling(); else stopTrialPolling();
+}
+
+function renderAttempts(attempts) {
+  if (!attempts.length) return "";
+  const rows = attempts.map((a) => `
+    <tr class="${a.stale ? "attempt-stale" : ""}">
+      <td>${a.attempt}</td>
+      <td class="mono">${a.epoch}</td>
+      <td class="mono">${a.expected_stream_id}</td>
+      <td class="mono">${a.header_block_len}B + ${a.encoder_instr_len}B = ${a.need_bytes}B</td>
+      <td>${a.stale ? `<span class="badge waiting">过期重算</span><div class="small">${escapeHtml(a.stale_reason || "")}</div>`
+                     : `<span class="badge delivered">有效</span>`}</td>
+      <td class="mono">${a.elapsed_ms === null ? "—" : a.elapsed_ms + "ms"}</td>
+    </tr>`).join("");
+  return `<table class="attempt-table small">
+    <thead><tr><th>回合</th><th>纪元</th><th>预期流号</th><th>实需字节</th><th>判定</th><th>回合耗时</th></tr></thead>
+    <tbody>${rows}</tbody></table>`;
+}
+
+function startTrialPolling() {
+  if (trialPollTimer) return;
+  trialPollTimer = setInterval(async () => {
+    try {
+      const r = await call("/api/trial");
+      refresh(r.state);
+    } catch (e) {
+      // 轮询失败不打断页面操作，下一轮继续
+      console.warn("trial poll failed:", e.message);
+    }
+  }, 400);
+}
+
+function stopTrialPolling() {
+  if (trialPollTimer) {
+    clearInterval(trialPollTimer);
+    trialPollTimer = null;
+  }
+}
+
 // ---- 事件绑定 ----
 $("btn-init").onclick = async () => {
   try {
@@ -150,7 +251,7 @@ $("btn-sample").onclick = async () => {
 
 $("btn-tick").onclick = async () => {
   try {
-    const r = await call("/api/tick");
+    const r = await call("/api/tick", {});
     refresh(r.state);
   } catch (e) { alert(e.message); }
 };
@@ -176,6 +277,24 @@ $("btn-add-request").onclick = async () => {
       headers: $("req-headers").value,
     });
     refresh(r.state);
+  } catch (e) { alert(e.message); }
+};
+
+$("btn-trial-submit").onclick = async () => {
+  try {
+    const r = await call("/api/trial", {
+      path: $("trial-path").value,
+      method: $("trial-method").value,
+      headers: $("trial-headers").value,
+      byte_limit: Number($("trial-limit").value),
+    });
+    refresh(r.state);
+  } catch (e) { alert(e.message); }
+};
+
+$("btn-trial-cancel").onclick = async () => {
+  try {
+    refresh(await call("/api/trial/cancel"));
   } catch (e) { alert(e.message); }
 };
 

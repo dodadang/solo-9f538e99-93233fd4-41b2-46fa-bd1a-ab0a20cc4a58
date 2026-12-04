@@ -90,6 +90,22 @@ th { color: var(--muted); font-weight: 600; }
 .badge.waiting { background: rgba(232,169,59,.18); color: var(--amber); border: 1px solid var(--amber); }
 .badge.delivered { background: rgba(47,191,113,.15); color: var(--green); border: 1px solid var(--green); }
 .badge.error { background: rgba(229,83,75,.15); color: var(--red); border: 1px solid var(--red); }
+.badge.trial { background: rgba(79,140,255,.18); color: var(--accent); border: 1px solid var(--accent); }
+
+.trial-panel {
+  margin-top: 12px;
+  border: 1px solid var(--card-border);
+  border-radius: 8px;
+  padding: 12px;
+  background: #121a2c;
+}
+.trial-head { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+.trial-meta { display: flex; gap: 16px; flex-wrap: wrap; margin: 8px 0; color: var(--muted); }
+.trial-reason { color: var(--red); }
+.attempt-table { margin-top: 8px; }
+.attempt-table th, .attempt-table td { padding: 5px 8px; }
+tr.attempt-stale { background: rgba(232,169,59,.08); }
+button:disabled { opacity: .45; cursor: not-allowed; }
 
 .hex { color: var(--purple); word-break: break-all; }
 .stream-box {
