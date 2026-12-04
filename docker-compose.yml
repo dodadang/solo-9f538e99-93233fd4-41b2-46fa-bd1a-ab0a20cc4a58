@@ -1,0 +1,8 @@
+services:
+  qpack-lab:
+    build: .
+    image: qpack-blocking-lab:latest
+    container_name: qpack-blocking-lab
+    ports:
+      - "8000:8000"
+    restart: unless-stopped

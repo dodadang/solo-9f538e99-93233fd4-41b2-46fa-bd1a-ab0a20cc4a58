@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.git/
+.gitignore
+tests/
+examples/
+README.md
+.pytest_cache/

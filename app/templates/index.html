@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>QPACK 指令迟到阻塞模拟台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>QPACK 指令迟到阻塞模拟台</h1>
+  <p class="subtitle">Flask + pylsqpack · 真实编码的 QPACK 字节 · 逐拍共享字节额度 · 编码器指令流可暂停/恢复</p>
+</header>
+
+<main>
+  <!-- 1. 开场参数 -->
+  <section class="card">
+    <h2>1. 开场设置</h2>
+    <div class="row">
+      <label>阻塞流数上限 (max_blocked)
+        <input id="max-blocked" type="number" min="0" max="65535" value="2">
+      </label>
+      <label>每拍可发字节数 (budget)
+        <input id="budget" type="number" min="1" value="24">
+      </label>
+      <button id="btn-init" class="primary">初始化会话</button>
+      <button id="btn-sample">载入阻塞复现样例</button>
+    </div>
+    <p class="hint">样例：先热表 → 暂停编码器流 → 加入引用新表项的请求；逐拍推进即可看到流进入等待、恢复后交付。</p>
+  </section>
+
+  <!-- 2. 控制区 -->
+  <section class="card">
+    <h2>2. 逐拍控制</h2>
+    <div class="row wrap">
+      <button id="btn-tick" class="primary big">推进一拍 ▶</button>
+      <button id="btn-pause">暂停编码器指令流</button>
+      <button id="btn-resume">恢复编码器指令流</button>
+      <label>调整每拍额度
+        <input id="budget-adjust" type="number" min="1" style="width:6em">
+      </label>
+      <button id="btn-budget">应用额度</button>
+    </div>
+    <div id="encoder-status" class="status-pill">编码器流：未知</div>
+  </section>
+
+  <!-- 3. 加入请求 -->
+  <section class="card">
+    <h2>3. 在两拍之间加入请求头</h2>
+    <div class="row wrap">
+      <label>:path <input id="req-path" value="/api/v1/resource" style="width:14em"></label>
+      <label>:method <input id="req-method" value="GET" style="width:6em"></label>
+      <label class="grow">附加头（每行一个 name: value）
+        <textarea id="req-headers" rows="2" placeholder="x-trace-id: trace-aaaa-1111"></textarea>
+      </label>
+      <button id="btn-add-request">加入请求</button>
+    </div>
+  </section>
+
+  <!-- 4. 各流状态 -->
+  <section class="card">
+    <h2>4. 请求流状态（等待 / 交付）</h2>
+    <table id="streams-table">
+      <thead>
+        <tr>
+          <th>流 ID</th><th>:path</th><th>状态</th><th>加入拍</th><th>交付拍</th>
+          <th>头块字节</th><th>编码器指令</th><th>流上已发</th><th>解码后头字段</th>
+        </tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <!-- 5. 待发字节队列 -->
+  <section class="card">
+    <h2>5. 各流待发字节队列（共享额度，流内保序）</h2>
+    <div id="pending-view" class="mono small"></div>
+  </section>
+
+  <!-- 6. 逐拍历史 -->
+  <section class="card">
+    <h2>6. 逐拍实发字节与交付记录</h2>
+    <table id="history-table">
+      <thead>
+        <tr><th>拍</th><th>额度</th><th>实发字节</th><th>分流明细</th><th>本拍交付</th><th>仍在等待</th><th>编码器流</th></tr>
+      </thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <!-- 7. 事件日志 -->
+  <section class="card">
+    <h2>7. 事件日志</h2>
+    <ol id="event-log" class="mono small"></ol>
+  </section>
+
+  <!-- 8. QPACK 字节解析 -->
+  <section class="card">
+    <h2>8. QPACK 字节解析器</h2>
+    <div class="row wrap">
+      <label>类型
+        <select id="decode-kind">
+          <option value="header">请求头块</option>
+          <option value="encoder">编码器指令流</option>
+          <option value="decoder">解码器反馈流</option>
+        </select>
+      </label>
+      <label class="grow">HEX
+        <input id="decode-hex" placeholder="例如 0482d110d71112">
+      </label>
+      <button id="btn-decode">解析</button>
+    </div>
+    <pre id="decode-out" class="mono small"></pre>
+  </section>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
